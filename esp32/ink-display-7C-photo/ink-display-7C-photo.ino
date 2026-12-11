@@ -81,7 +81,7 @@ GxEPD2_7C<
 // =======================
 //  静态每日相册 BIN 路径前缀，建议修改，防止隐私泄露。需同步修改 config.py 中的 DOWNLOAD_KEY。
 // =======================
-#define DAILY_PHOTO_PATH_PREFIX "/static/inktime/yourdownloadkey/photo_"
+#define DAILY_PHOTO_PATH_PREFIX "/static/inktime/94VkrF4ik-2wl4qod8S68w/photo_"
 #define DAILY_PHOTO_COUNT       5   // 0..4
 
 // =======================

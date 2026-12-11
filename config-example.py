@@ -1,23 +1,23 @@
 # 照片库路径（你自己的相册目录）
-IMAGE_DIR = ["./test"]
+IMAGE_DIR = ["Z:/admin"]
 
 # 数据库路径（建议保持默认）
 DB_PATH = "./photos.db"
 
 # VLM 模型接口（如 LM Studio）
-API_URL = "http://127.0.0.1:1234/v1/chat/completions"
-MODEL_NAME = "Qwen3.5-27B-IQ4_XS"
+API_URL = "http://127.0.0.1:8080/v1/chat/completions"
+MODEL_NAME = "Qwen4-35B-A3B-UD-IQ4_XS"
 API_KEY = ""
 
 # 每次最多处理多少张的图片
 BATCH_LIMIT = None
 
 # 请求超时时间（秒）
-TIMEOUT = 600
+TIMEOUT = 1200
 
 # 为防止照片隐私泄露，建议为 ESP32 下载路径加一个随机前缀作为密钥
 # 前缀修改后，请同步修改 esp32/ink-display-7C-photo/ink-display-7C-photo.ino 固件中的 DAILY_PHOTO_PATH_PREFIX 字段）
-DOWNLOAD_KEY = "yourdownloadkey"
+DOWNLOAD_KEY = "94VkrF4ik-2wl4qod8S68w"
 
 # Flask 静态服务
 FLASK_HOST = "0.0.0.0"

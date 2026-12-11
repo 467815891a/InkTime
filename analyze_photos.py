@@ -4,6 +4,7 @@
 from pathlib import Path
 import base64
 import json
+import re
 import sqlite3
 import os
 import subprocess
@@ -168,8 +169,10 @@ TIMEOUT = float(getattr(cfg, "TIMEOUT", 600) or 600)
 
 # 发送给 VLM 之前，先把图片长边缩放到该值（像素）。
 # 0 表示不缩放。
-# 本地推理可保持较高值；云端推理建议降低（减少 token/成本）。
-VLM_MAX_LONG_EDGE = int(getattr(cfg, "VLM_MAX_LONG_EDGE", 2560) or 2560)
+# 注意：本地 Vulkan 后端（Intel Arc A770）的 mmproj 编码器在图像 token
+# 过多（约 >1500，对应长边 >~1300px）时会死锁，因此默认压到 1280。
+# 更换后端（CUDA / 云端）后可调回 2560。
+VLM_MAX_LONG_EDGE = int(getattr(cfg, "VLM_MAX_LONG_EDGE", 1280) or 1280)
 
 # 中文城市数据库位置
 WORLD_CITIES_CSV = Path(str(getattr(cfg, "WORLD_CITIES_CSV", "data/world_cities_zh.csv") or "data/world_cities_zh.csv")).expanduser()
@@ -493,8 +496,9 @@ def generate_side_caption(image_path: Path) -> str | None:
             },
         ],
         "temperature": 0.7,
-        "max_tokens": 8192,
-        "repeat_penalty": 1,
+        # 主分析保留思考过程(评分质量更好),预算给足:思考长尾 + JSON 输出
+        "max_tokens": 4096,
+        "repeat_penalty": 1.05,
         "top_p": 0.6,
         "top_k": 10,
         "typical_p": 1.0,
@@ -633,15 +637,22 @@ def read_gps_with_exiftool(path: Path):
     except Exception:
         return None
 
-    lat = data.get("GPSLatitude")
-    lon = data.get("GPSLongitude")
-    alt = data.get("GPSAltitude")
+    def _num(v):
+        # exiftool 对无 GPS 的图可能返回空串或 "undef" 而非 null
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    lat = _num(data.get("GPSLatitude"))
+    lon = _num(data.get("GPSLongitude"))
+    alt = _num(data.get("GPSAltitude"))
     if lat is None or lon is None:
         return None
     return {
-        "lat": float(lat),
-        "lon": float(lon),
-        "alt": float(alt) if alt is not None else None,
+        "lat": lat,
+        "lon": lon,
+        "alt": alt,
     }
 
 
@@ -841,6 +852,60 @@ def get_city_resolver():
     return resolve
 
 
+def _fix_unescaped_quotes(text: str) -> str | None:
+    """
+    修复 JSON 字符串值内部未转义的英文双引号。
+
+    场景：caption 里引用画面上的文字，如
+        {"caption": "黑板上写着"综合组集体备课"和日期"}
+    值内部的 " 在 JSON 里非法。策略：解析失败位置之前的引号结构
+    是确定的，从失败点往前找"值边界"，把边界之内的引号转义。
+
+    实现：逐字符扫描，维护"我们处于字符串内"的状态；遇到字符串内
+    引号时，向后看——若下一个非空白字符是 , } ] 则判定为字符串结束，
+    否则视为内容引号转义。启发式在"引号后紧跟逗号"的罕见场景可能
+    误判，但整体验证（json.loads）失败会返回 None，不会写坏数据。
+    """
+    BS, DQ = '\\', '"'
+    out = []
+    in_str = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == BS:
+            out.append(ch)
+            if i + 1 < n:
+                out.append(text[i + 1])
+            i += 2
+            continue
+        if ch == DQ:
+            if not in_str:
+                in_str = True
+                out.append(ch)
+            else:
+                # 关键：'": "' 这种"值结束+新键开始"的序列。
+                # 引号后若是 ':'，说明它是"键名结束"——但键名内部不该有引号，
+                # 走到这说明前面把值边界判错了；简单起见同样视为结构引号。
+                j = i + 1
+                while j < n and text[j] in ' \t\r\n':
+                    j += 1
+                nxt = text[j] if j < n else ''
+                if nxt in ',}]:' :
+                    in_str = False
+                    out.append(ch)
+                else:
+                    out.append(BS + DQ)
+        else:
+            out.append(ch)
+        i += 1
+    fixed = ''.join(out)
+    try:
+        json.loads(fixed)
+    except Exception:
+        return None
+    return fixed
+
+
 def call_vlm(image_path: Path) -> dict:
     try:
         img_b64 = encode_image_to_b64(image_path)
@@ -925,9 +990,12 @@ def call_vlm(image_path: Path) -> dict:
             },
         ],
         "temperature": 0.2,
-        "max_tokens": 8192,
-        "repeat_penalty": 1,
+        "max_tokens": 1024,
+        "repeat_penalty": 1.05,
         "stop":["```"],
+        # 一句话文案不需要思考过程;Qwen4 思考模型若不关掉,
+        # 思考链可能吃满 max_tokens 导致 content 为空(finish_reason=length)
+        "chat_template_kwargs": {"enable_thinking": False},
         "stream": False,
     }
 
@@ -948,8 +1016,31 @@ def call_vlm(image_path: Path) -> dict:
     try:
         obj = json.loads(content)
     except Exception:
-        print("[DEBUG] 非 JSON 输出：", content)
-        raise RuntimeError("解析失败：模型未按 JSON 输出")
+        # 模型输出常有语法瑕疵，尝试容错修复而不是直接失败：
+        # 1) 提取第一个 { 到最后一个 } 之间的内容（去掉前后缀/Markdown）
+        # 2) 修复字符串值内部的未转义英文引号，如 "黑板上写着"综合组备课""
+        #    （中文引号“”是合法字符不会出问题；英文引号 " 在值内是非法 JSON）
+        obj = None
+        m = re.search(r'\{.*\}', content, flags=re.DOTALL)
+        if m:
+            candidate = m.group(0)
+            try:
+                obj = json.loads(candidate)
+            except Exception:
+                fixed = _fix_unescaped_quotes(candidate)
+                if fixed:
+                    try:
+                        obj = json.loads(fixed)
+                    except Exception:
+                        obj = None
+        if obj is None:
+            print("[DEBUG] 非 JSON 输出：", content)
+            raise RuntimeError("解析失败：模型未按 JSON 输出")
+
+    # type 字段容错：模型偶尔输出数组（prompt 说可以带多个 type），
+    # 统一成逗号分隔的字符串，避免存库变成 "['旅行', '风景']"
+    if isinstance(obj.get("type"), (list, tuple)):
+        obj["type"] = "、" .join(str(t).strip() for t in obj["type"] if str(t).strip())
 
     return obj, exif_info
 
@@ -1030,10 +1121,12 @@ def main():
         deleted = cur_clean.rowcount if cur_clean.rowcount is not None else 0
         conn.commit()
 
-        after_cnt = cur_clean.execute(
-            "SELECT COUNT(*) FROM photo_scores WHERE path LIKE ?",
-            (image_dir_prefix + "%",),
-        ).fetchone()[0]
+        after_cnt = 0
+        for img_dir in IMAGE_DIRS:
+            after_cnt += cur_clean.execute(
+                "SELECT COUNT(*) FROM photo_scores WHERE path LIKE ?",
+                (str(img_dir) + "%",),
+            ).fetchone()[0]
 
         if deleted > 0:
             print(f"[CLEAN] 已同步删除 {deleted} 条数据库残留记录（当前目录：{before_cnt} → {after_cnt}）。")
