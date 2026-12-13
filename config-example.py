@@ -25,11 +25,8 @@ FLASK_PORT = 8765
 # 是否开启照片库 WebUI（前期检验提示词选片效果时使用，跑通后建议关闭）
 ENABLE_REVIEW_WEBUI = True
 
-# 离线中文城市名索引，使用 geonames 数据制作
-WORLD_CITIES_CSV = "./data/world_cities_zh.csv"
-
-# 网格大小（纬度/经度度数）；越大越快但精度略差。1.0 对大多数场景够用。
-CITY_GRID_DEG = 1.0
+# 区县级行政边界 GeoJSON（坐标反查用，已随仓库提供）。
+COUNTY_GEOJSON = "./data/china_county.geojson"
 
 # 你的“常驻常驻”坐标（用于判断是否为旅行期间照片，从而对评分进行小幅加成）
 # 照片 GPS 距离常驻地超过 HOME_RADIUS_KM，则视为“异地”

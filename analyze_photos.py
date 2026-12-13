@@ -181,12 +181,12 @@ TIMEOUT = float(getattr(cfg, "TIMEOUT", 600) or 600)
 # 更换后端（CUDA / 云端）后可调回 2560。
 VLM_MAX_LONG_EDGE = int(getattr(cfg, "VLM_MAX_LONG_EDGE", 1280) or 1280)
 
-# 中文城市数据库位置
-WORLD_CITIES_CSV = Path(str(getattr(cfg, "WORLD_CITIES_CSV", "data/world_cities_zh.csv") or "data/world_cities_zh.csv")).expanduser()
-if not WORLD_CITIES_CSV.is_absolute():
-    WORLD_CITIES_CSV = (ROOT_DIR / WORLD_CITIES_CSV).resolve()
+# 区县级行政边界 GeoJSON（坐标反查用，已随仓库提供）
+COUNTY_GEOJSON = Path(str(getattr(cfg, "COUNTY_GEOJSON", "data/china_county.geojson") or "data/china_county.geojson")).expanduser()
+if not COUNTY_GEOJSON.is_absolute():
+    COUNTY_GEOJSON = (ROOT_DIR / COUNTY_GEOJSON).resolve()
 
-CITY_GRID_DEG = float(getattr(cfg, "CITY_GRID_DEG", 1.0) or 1.0)
+# 点不在任何县面内时，回退到“最近县质心”的最大可接受距离（公里），超出则返回空
 CITY_MAX_DISTANCE_KM = float(getattr(cfg, "CITY_MAX_DISTANCE_KM", 80.0) or 80.0)
 HOME_LAT = float(getattr(cfg, "HOME_LAT", 22.543096) or 22.543096)
 HOME_LON = float(getattr(cfg, "HOME_LON", 114.057865) or 114.057865)
@@ -801,14 +801,9 @@ def format_eta(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-import csv
 import math
-from typing import Dict, List, Tuple, Optional
+import threading
 
-CityRecord = Tuple[float, float, str, str]  # (lat, lon, name_zh, name_en)
-
-_CITY_CACHE_CITIES: List[CityRecord] | None = None
-_CITY_CACHE_GRID: Dict[Tuple[int, int], List[int]] | None = None
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     r = 6371.0
@@ -820,89 +815,125 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
     return r * c
 
-def grid_key(lat: float, lon: float) -> Tuple[int, int]:
-    gx = int(math.floor(lat / CITY_GRID_DEG))
-    gy = int(math.floor(lon / CITY_GRID_DEG))
-    return gx, gy
 
-def load_world_cities(csv_path: Path) -> Tuple[List[CityRecord], Dict[Tuple[int, int], List[int]]]:
-    if not csv_path.exists():
-        raise SystemExit(f"[FATAL] 找不到城市索引文件: {csv_path}")
+# --------------------------
+# 区县级坐标反查（GeoJSON 点到面内）
+# --------------------------
+# 用阿里云 DataV 的全国区县边界（随仓库提供，精确到县/区），
+# 以 shapely STRtree 做空间索引：坐标落在哪个县就返回哪个县名。
+_COUNTY_CACHE: tuple | None = None
+_COUNTY_LOCK = threading.Lock()
 
-    cities: List[CityRecord] = []
-    grid_index: Dict[Tuple[int, int], List[int]] = {}
 
-    with csv_path.open("r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
+def _load_county_index():
+    """惰性加载区县 GeoJSON 并构建 shapely 空间索引（进程内只构建一次）。"""
+    global _COUNTY_CACHE
+    if _COUNTY_CACHE is not None:
+        return _COUNTY_CACHE
+    with _COUNTY_LOCK:
+        if _COUNTY_CACHE is not None:
+            return _COUNTY_CACHE
+
+        try:
+            from shapely.geometry import shape
+            from shapely.strtree import STRtree
+        except ImportError as e:
+            raise SystemExit(
+                "[FATAL] 缺少 shapely，无法做区县级坐标反查。请先安装依赖：pip install -r requirements.txt"
+            ) from e
+
+        if not COUNTY_GEOJSON.exists():
+            raise SystemExit(
+                f"[FATAL] 找不到区县级 GeoJSON：{COUNTY_GEOJSON}\n"
+                f"        该文件应随仓库提供；若缺失请从版本库恢复（git checkout -- data/china_county.geojson）。"
+            )
+
+        with COUNTY_GEOJSON.open("r", encoding="utf-8") as f:
+            fc = json.load(f)
+
+        geoms: list = []
+        names: list[str] = []
+        centroids: list = []
+        for feat in fc.get("features", []):
+            geom = feat.get("geometry")
+            if not geom:
+                continue
+            props = feat.get("properties") or {}
+            # 入库地名用“市+县区”的 full（旧版无 full 时退回 name）
+            name = str(props.get("full") or props.get("name") or "").strip()
+            county = str(props.get("name") or "").strip()
+            if county.endswith("直辖"):
+                # 行委之类没有正式县名（如“海西蒙古族藏族自治州直辖”），退回上一级市/州名
+                name = str(props.get("city") or name).strip()
+            if not name:
+                continue
             try:
-                lat = float((row.get("lat") or "").strip())
-                lon = float((row.get("lon") or "").strip())
+                g = shape(geom)
+                if g.is_empty:
+                    continue
+                centroid = g.centroid
             except Exception:
                 continue
-            name_en = (row.get("name_en") or "").strip()
-            name_zh = (row.get("name_zh") or "").strip()
-            cities.append((lat, lon, name_zh, name_en))
+            geoms.append(g)
+            names.append(name)
+            centroids.append(centroid)
 
-    for idx, (lat, lon, name_zh, name_en) in enumerate(cities):
-        key = grid_key(lat, lon)
-        grid_index.setdefault(key, []).append(idx)
+        if not geoms:
+            raise SystemExit(f"[FATAL] 区县级 GeoJSON 解析为空：{COUNTY_GEOJSON}")
 
-    print(f"[INFO] 已加载中文城市库: {csv_path}")
-    return cities, grid_index
+        tree = STRtree(geoms)
+        _COUNTY_CACHE = (geoms, names, centroids, tree)
+        print(f"[INFO] 已加载区县级行政边界：{len(geoms)} 个区县（{COUNTY_GEOJSON.name}）。")
+        return _COUNTY_CACHE
 
-def find_nearest_city(
-    lat: float,
-    lon: float,
-    cities: List[CityRecord],
-    grid_index: Dict[Tuple[int, int], List[int]],
-    max_km: float = 80.0,
-) -> str:
-    if not cities:
-        return ""
-
-    gx, gy = grid_key(lat, lon)
-
-    def collect_candidates(radius: int) -> List[int]:
-        cand: List[int] = []
-        for dx in range(-radius, radius + 1):
-            for dy in range(-radius, radius + 1):
-                bucket = grid_index.get((gx + dx, gy + dy))
-                if bucket:
-                    cand.extend(bucket)
-        return cand
-
-    candidates = collect_candidates(radius=1)
-    if not candidates:
-        candidates = collect_candidates(radius=2)
-    if not candidates:
-        return ""
-
-    best_idx: Optional[int] = None
-    best_dist = float("inf")
-
-    for idx in candidates:
-        city_lat, city_lon, name_zh, name_en = cities[idx]
-        d = haversine_km(lat, lon, city_lat, city_lon)
-        if d < best_dist:
-            best_dist = d
-            best_idx = idx
-
-    if best_idx is None or best_dist > max_km:
-        return ""
-
-    _, _, name_zh, name_en = cities[best_idx]
-    return name_zh or name_en or ""
 
 def get_city_resolver():
-    global _CITY_CACHE_CITIES, _CITY_CACHE_GRID
-    if _CITY_CACHE_CITIES is None or _CITY_CACHE_GRID is None:
-        _CITY_CACHE_CITIES, _CITY_CACHE_GRID = load_world_cities(WORLD_CITIES_CSV)
+    """返回 resolve(lat, lon) -> 区县级地名。
+    点落在某个县面内则返回该县名；否则回退到最近的县质心（超出 CITY_MAX_DISTANCE_KM 返回空）。
+    """
+    geoms, names, centroids, tree = _load_county_index()
+    from shapely.geometry import Point
+
+    max_deg = CITY_MAX_DISTANCE_KM / 111.0  # 粗略：1 度约 111 km，仅用于近邻候选范围
 
     def resolve(lat: float | None, lon: float | None) -> str:
         if lat is None or lon is None:
             return ""
-        return find_nearest_city(lat, lon, _CITY_CACHE_CITIES, _CITY_CACHE_GRID, max_km=CITY_MAX_DISTANCE_KM)
+        try:
+            pt = Point(float(lon), float(lat))
+        except Exception:
+            return ""
+
+        # 1) 精确点在面内
+        try:
+            hit = tree.query(pt, predicate="contains")
+        except Exception:
+            hit = [i for i in tree.query(pt) if geoms[int(i)].contains(pt)]
+        if len(hit) > 0:
+            return names[int(hit[0])]
+
+        # 2) 边界点：与某个县相交/接触
+        try:
+            inter = tree.query(pt, predicate="intersects")
+        except Exception:
+            inter = []
+        if len(inter) > 0:
+            return names[int(inter[0])]
+
+        # 3) 兜底：附近一定范围内最近的县质心
+        best_i, best_d = -1, float("inf")
+        try:
+            near = tree.query(pt.buffer(max_deg))
+        except Exception:
+            near = range(len(centroids))
+        for i in near:
+            c = centroids[int(i)]
+            d = haversine_km(float(lat), float(lon), float(c.y), float(c.x))
+            if d < best_d:
+                best_d, best_i = d, int(i)
+        if best_i >= 0 and best_d <= CITY_MAX_DISTANCE_KM:
+            return names[best_i]
+        return ""
 
     return resolve
 
@@ -1239,6 +1270,7 @@ def main():
         print(f"[INFO] 本次队列中有 {prio_stats['fav']} 张已标记“喜欢”的照片，已排在最前。")
     print("[INFO] 排序完成：喜欢的照片排在最前，其余按扫描顺序（未分析照片没有分数，不按分数排序）。")
 
+        
     if BATCH_LIMIT is not None:
         target_items = target_items[:BATCH_LIMIT]
     
