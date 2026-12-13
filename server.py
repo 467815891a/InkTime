@@ -6,6 +6,7 @@ from pathlib import Path
 from flask import Flask, abort, send_file, Response, request, redirect
 from urllib.parse import quote, unquote
 import mimetypes
+import hashlib
 import sqlite3
 import json
 import html
@@ -59,6 +60,12 @@ REVIEW_PAGE_SIZE = 100
 _MD_CACHE: dict[str, object] = {"md_list": [], "built_at": 0.0}
 _MD_CACHE_TTL_SEC = 300.0  # 5 分钟
 
+# /review 类型筛选的可用类型列表缓存
+_TYPE_CACHE: dict[str, object] = {"type_list": [], "built_at": 0.0}
+
+# favorite 列是否已经补齐（老库自动升级）
+_FAV_COLUMN_READY = False
+
 def _load_all_md_list() -> list[str]:
     """从全库提取所有存在的 MM-DD（去重、排序）。用于前端“随机一天”。"""
     if not DB_PATH.exists():
@@ -94,6 +101,260 @@ def _load_all_md_list() -> list[str]:
     _MD_CACHE["built_at"] = now
     return md_list
 
+
+def _ensure_favorite_column() -> None:
+    """老库补齐 favorite 列（0/1）。列已存在或库还没有时都不阻塞流程。"""
+    global _FAV_COLUMN_READY
+    if _FAV_COLUMN_READY or not DB_PATH.exists():
+        return
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute("ALTER TABLE photo_scores ADD COLUMN favorite INTEGER DEFAULT 0")
+        conn.commit()
+    except sqlite3.OperationalError:
+        # duplicate column（已存在）或 photo_scores 表尚未创建
+        pass
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    _FAV_COLUMN_READY = True
+
+
+def parse_type_tags(ptype_val) -> list[str]:
+    """把 DB 的 type 字段解析成 tag 数组。
+    兼容三种常见存储：
+    - JSON 数组：   ["人物","日常"]
+    - 伪数组文本：  [人物, 日常] / [人物，日常]
+    - 普通字符串：  人物,日常 / 人物/日常 / 人物、日常
+    注意：这里是容错解析，目的是不让页面因坏数据 500。
+    """
+    if ptype_val is None:
+        return []
+    s = str(ptype_val).strip()
+    if not s:
+        return []
+
+    # 1) 先尝试严格 JSON
+    if s.startswith("[") and s.endswith("]"):
+        try:
+            arr = json.loads(s)
+            if isinstance(arr, list):
+                return [t for t in (str(x).strip() for x in arr) if t]
+        except Exception:
+            # JSON 不合法：继续走容错
+            pass
+
+    # 2) 容错：去掉最外层 [] 以及引号，然后按逗号/顿号/斜杠/空格切
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1].strip()
+    s = s.replace('"', '').replace("'", "")
+
+    for sep in ("，", "、", "/", " ", ","):
+        s = s.replace(sep, "\x00")
+    return [p for p in (x.strip() for x in s.split("\x00")) if p]
+
+
+def _type_norm_sql_expr(col: str = "type") -> str:
+    """把 type 字段在 SQL 里归一化成 ",a,b,c," 形式，便于按类型精确匹配单个 tag。"""
+    expr = f"COALESCE({col}, '')"
+    for src in ("、", "，", "/", ",", " "):
+        expr = f"replace({expr}, '{src}', ',')"
+    return f"(',' || {expr} || ',')"
+
+
+def _load_all_type_list() -> list[dict]:
+    """从全库统计每个类型 tag 的照片数量（按数量降序）。用于 /review 类型筛选。"""
+    if not DB_PATH.exists():
+        return []
+
+    import time
+    now = time.time()
+    try:
+        built_at = float(_TYPE_CACHE.get("built_at") or 0.0)
+    except Exception:
+        built_at = 0.0
+    if (now - built_at) < _MD_CACHE_TTL_SEC:
+        cached = _TYPE_CACHE.get("type_list")
+        if isinstance(cached, list):
+            return list(cached)
+
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    rows = c.execute("SELECT type FROM photo_scores").fetchall()
+    conn.close()
+
+    counter: dict[str, int] = {}
+    for (ptype,) in rows:
+        for t in set(parse_type_tags(ptype)):
+            counter[t] = counter.get(t, 0) + 1
+
+    type_list = [{"type": k, "count": v} for k, v in counter.items()]
+    type_list.sort(key=lambda x: (-x["count"], x["type"]))
+
+    _TYPE_CACHE["type_list"] = type_list
+    _TYPE_CACHE["built_at"] = now
+    return type_list
+
+def refresh_photo_list() -> None:
+    """启动时把磁盘上的照片同步为数据库记录。
+
+    两步动作：
+    1. 迁移失效路径：照片被移动/目录改名后，按文件名把旧记录接到新路径上，
+       并合并同文件的重复记录（保留已分析的那一条，合并喜欢标记）。
+    2. 对磁盘上还没入库的照片，插入只有 path 的占位记录（caption / 分数 /
+       exif 均为 NULL），这样即使还没跑过分析，也能在 /review 预览、标记喜欢；
+       后续 analyze_photos 会把 caption/side_caption 为空的记录当作“缺字段”重新完整分析。
+
+    NAS 不可用或扫描出错时仅告警，不阻塞服务启动。
+    """
+    # 必须与 analyze_photos.list_images 的白名单一致，否则一边插、一边删，每次重启都来回拉锯
+    exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".heic", ".heif"}
+
+    def _is_screenshot(p: Path) -> bool:
+        return "screenshot" in str(p).lower()
+
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        # 首次启动、库还不存在时建一个最小可用表；analyze_photos 的
+        # ensure_table 会在后续补齐其余列。
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS photo_scores (
+                path          TEXT PRIMARY KEY,
+                caption       TEXT,
+                type          TEXT,
+                memory_score  REAL,
+                beauty_score  REAL,
+                reason        TEXT,
+                width         INTEGER,
+                height        INTEGER,
+                orientation   TEXT,
+                used_at       TEXT,
+                exif_json     TEXT,
+                raw_json      TEXT,
+                side_caption  TEXT,
+                favorite      INTEGER DEFAULT 0
+            )
+            """
+        )
+        try:
+            conn.execute("ALTER TABLE photo_scores ADD COLUMN favorite INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
+
+        existing = {str(r[0]) for r in conn.execute("SELECT path FROM photo_scores").fetchall()}
+
+        def _norm(s: str) -> str:
+            """归一化路径分隔符：Windows 下 / 与 \\ 等价，不归一会把同一文件当成两条记录。"""
+            return str(s).replace("/", "\\").rstrip("\\")
+
+        def _fname(s: str) -> str:
+            return _norm(s).rsplit("\\", 1)[-1].lower()
+
+        # 当前已入库记录的 norm -> 原始路径
+        raw_of_norm = {_norm(p): p for p in existing}
+
+        # 1）先扫磁盘
+        disk_paths: list[str] = []
+        by_name: dict[str, str] = {}
+        scanned = 0
+        for base_dir in IMAGE_DIRS:
+            if not base_dir.exists():
+                print(f"[SYNC] 目录不存在，跳过：{base_dir}")
+                continue
+            print(f"[SYNC] 扫描目录：{base_dir}")
+            for p in base_dir.rglob("*"):
+                scanned += 1
+                if scanned % 2000 == 0:
+                    print(f"[SYNC] 已扫描 {scanned} 个文件……")
+                try:
+                    if not p.is_file():
+                        continue
+                except OSError:
+                    continue
+                if p.suffix.lower() not in exts:
+                    continue
+                if _is_screenshot(p):
+                    continue
+                sp = str(p)
+                disk_paths.append(sp)
+                key = _fname(sp)
+                if key not in by_name:
+                    by_name[key] = sp
+                elif _norm(by_name[key]) != _norm(sp):
+                    by_name[key] = ""  # 重名：无法判定是哪一张，不做迁移
+
+        disk_norm = {_norm(sp) for sp in disk_paths}
+
+        # 2）迁移失效路径：照片被移动或目录改名后，按文件名把旧记录接到新位置。
+        #    否则既会在页面上凭空少掉一批照片（路径映射不到就无法出图），
+        #    又会被当成新照片重复插一条未分析的占位记录。
+        migrated = merged = dropped = 0
+        for old in [p for p in existing if _norm(p) not in disk_norm]:
+            new = by_name.get(_fname(old))
+            if not new:
+                continue  # 磁盘上确实没有了：保留记录，不删用户数据
+            old_fav = conn.execute(
+                "SELECT COALESCE(favorite, 0), (caption IS NOT NULL OR side_caption IS NOT NULL OR memory_score IS NOT NULL)"
+                " FROM photo_scores WHERE path = ?", (old,)
+            ).fetchone()
+            src_fav = int(old_fav[0] or 0) if old_fav else 0
+            src_analyzed = bool(old_fav[1]) if old_fav else False
+
+            dup_raw = raw_of_norm.get(_norm(new))
+            if dup_raw is not None:
+                # 新路径上已经有一条记录：保留“有分析结果”的那一条，合并喜欢标记
+                dup = conn.execute(
+                    "SELECT COALESCE(favorite, 0), (caption IS NOT NULL OR side_caption IS NOT NULL OR memory_score IS NOT NULL)"
+                    " FROM photo_scores WHERE path = ?", (dup_raw,)
+                ).fetchone()
+                dup_fav = int(dup[0] or 0) if dup else 0
+                dup_analyzed = bool(dup[1]) if dup else False
+                if dup_analyzed and not src_analyzed:
+                    conn.execute("UPDATE photo_scores SET favorite = MAX(COALESCE(favorite,0), ?) WHERE path = ?",
+                                 (src_fav, dup_raw))
+                    conn.execute("DELETE FROM photo_scores WHERE path = ?", (old,))
+                    existing.discard(old)
+                    raw_of_norm.pop(_norm(old), None)
+                    dropped += 1
+                    continue
+                conn.execute("DELETE FROM photo_scores WHERE path = ?", (dup_raw,))
+                src_fav = max(src_fav, dup_fav)
+                existing.discard(dup_raw)
+                raw_of_norm.pop(_norm(dup_raw), None)
+                merged += 1
+
+            conn.execute("UPDATE photo_scores SET path = ?, favorite = ? WHERE path = ?", (new, src_fav, old))
+            existing.discard(old)
+            existing.add(new)
+            raw_of_norm.pop(_norm(old), None)
+            raw_of_norm[_norm(new)] = new
+            migrated += 1
+
+        # 3）磁盘上还没入库的照片才补占位记录
+        added = 0
+        for sp in disk_paths:
+            if _norm(sp) in raw_of_norm:
+                continue
+            conn.execute("INSERT OR IGNORE INTO photo_scores (path) VALUES (?)", (sp,))
+            existing.add(sp)
+            raw_of_norm[_norm(sp)] = sp
+            added += 1
+
+        conn.commit()
+        total = conn.execute("SELECT COUNT(1) FROM photo_scores").fetchone()[0]
+        conn.close()
+        global _FAV_COLUMN_READY
+        _FAV_COLUMN_READY = True
+        print(
+            f"[SYNC] 照片列表同步完成：迁移失效路径 {migrated} 条，合并重复 {merged} 条，"
+            f"丢弃冗余占位 {dropped} 条，新增 {added} 张占位记录，数据库共 {total} 张。"
+        )
+    except Exception as e:
+        print(f"[WARN] 启动同步照片列表失败（已忽略，不影响服务）：{e}")
+
+
 app = Flask(__name__)
 def _require_webui_enabled() -> None:
     if not ENABLE_REVIEW_WEBUI:
@@ -106,6 +367,43 @@ def _safe_join(base: Path, rel: str) -> Path:
     if not str(p).startswith(str(base.resolve())):
         raise ValueError("path traversal blocked")
     return p
+
+
+# 浏览器普遍不放 HEIC/HEIF，预览前转成 JPEG
+_HEIF_EXTS = {".heic", ".heif"}
+_HEIF_CACHE_DIR = BIN_OUTPUT_DIR / "heic_cache"
+
+
+def _heic_preview_file(p: Path) -> Path:
+    """把 HEIC/HEIF 转成一份磁盘缓存的 JPEG，供 review 页预览。"""
+    from PIL import Image, ImageOps
+
+    _HEIF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    st = p.stat()
+    key = hashlib.md5(f"{p}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")).hexdigest()[:16]
+    out = _HEIF_CACHE_DIR / f"{key}.jpg"
+    if out.exists() and out.stat().st_size > 0:
+        return out
+    tmp = out.with_suffix(".part")
+    with Image.open(p) as im:
+        ImageOps.exif_transpose(im).convert("RGB").save(tmp, "JPEG", quality=88, optimize=True)
+    tmp.replace(out)
+    _prune_heic_cache()
+    return out
+
+
+def _prune_heic_cache(keep: int = 2000) -> None:
+    """给缓存封顶：超出后删最旧的，避免 output/heic_cache 只涨不消。"""
+    try:
+        files = sorted(
+            _HEIF_CACHE_DIR.glob("*.jpg"),
+            key=lambda f: f.stat().st_mtime,
+            reverse=True,
+        )
+        for stale in files[keep:]:
+            stale.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def _send_static_file(p: Path) -> Response:
@@ -144,8 +442,9 @@ def _make_image_url(path_str: str) -> str:
 # --------------------------
 
 
-def load_rows(page: int = 1, page_size: int = REVIEW_PAGE_SIZE, md: str = "", sort: str = "memory"):
-    """分页读取 review 数据。支持按 MM-DD 过滤与排序。返回 (rows, total_count)."""
+def load_rows(page: int = 1, page_size: int = REVIEW_PAGE_SIZE, md: str = "", sort: str = "memory", ptype: str = "", fav_only: bool = False, todo_only: bool = False):
+    """分页读取 review 数据。支持按 MM-DD / 类型 / 只看喜欢 / 只看未分析 过滤与排序。返回 (rows, total_count)."""
+    _ensure_favorite_column()
     if not DB_PATH.exists():
         raise SystemExit(f"找不到数据库文件: {DB_PATH}")
 
@@ -165,12 +464,32 @@ def load_rows(page: int = 1, page_size: int = REVIEW_PAGE_SIZE, md: str = "", so
     md_expr = f"(substr({dt_expr}, 6, 2) || '-' || substr({dt_expr}, 9, 2))"
 
     where_sql = ""
+    where_parts: list[str] = []
     params: list[object] = []
 
+    # 只看未分析：server 启动时同步进来的占位记录（还没生成文案/评分）。
+    # 这类记录没有 exif 与 type，再叠加日期/类型筛选只会得到空集，故忽略这两项。
+    todo_only = bool(todo_only)
+    if todo_only:
+        where_parts.append("(caption IS NULL OR side_caption IS NULL)")
+
     md = (md or "").strip()
-    if md and len(md) == 5 and md[2] == "-":
-        where_sql = f"WHERE {dt_expr} IS NOT NULL AND {md_expr} = ?"
+    if not todo_only and md and len(md) == 5 and md[2] == "-":
         params.append(md)
+        where_parts.append(f"{dt_expr} IS NOT NULL AND {md_expr} = ?")
+
+    # 类型筛选：把 "人物, 日常" 这类多 tag 字段归一化后按单个 tag 匹配
+    ptype = (ptype or "").strip()
+    if not todo_only and ptype and "," not in ptype and "、" not in ptype:
+        params.append(ptype)
+        where_parts.append(f"{_type_norm_sql_expr()} LIKE ('%,' || ? || ',%')")
+
+    # 只看喜欢
+    if fav_only:
+        where_parts.append("COALESCE(favorite, 0) = 1")
+
+    if where_parts:
+        where_sql = "WHERE " + " AND ".join(where_parts)
 
     # total_count 也要跟随过滤
     if where_sql:
@@ -187,6 +506,12 @@ def load_rows(page: int = 1, page_size: int = REVIEW_PAGE_SIZE, md: str = "", so
         order_sql = f"ORDER BY ({dt_expr} IS NULL) ASC, {dt_expr} DESC, path"
     elif sort == "time_old":
         order_sql = f"ORDER BY ({dt_expr} IS NULL) ASC, {dt_expr} ASC, path"
+    elif sort == "favorite":
+        # 喜欢的优先，其次按回忆度/美观度
+        order_sql = (
+            "ORDER BY COALESCE(favorite, 0) DESC, COALESCE(memory_score, -1) DESC, "
+            "COALESCE(beauty_score, -1) DESC, path"
+        )
     else:
         # 默认 memory
         order_sql = "ORDER BY COALESCE(memory_score, -1) DESC, COALESCE(beauty_score, -1) DESC, path"
@@ -203,7 +528,8 @@ def load_rows(page: int = 1, page_size: int = REVIEW_PAGE_SIZE, md: str = "", so
                height,
                orientation,
                used_at,
-               side_caption
+               side_caption,
+               COALESCE(favorite, 0)
         FROM photo_scores
         {where_sql}
         {order_sql}
@@ -215,6 +541,22 @@ def load_rows(page: int = 1, page_size: int = REVIEW_PAGE_SIZE, md: str = "", so
 
     conn.close()
     return rows, int(total_count)
+
+
+def count_pending_photos() -> int:
+    """未分析（占位）照片数量，用于页面提示。库不存在或查询异常时返回 0。"""
+    if not DB_PATH.exists():
+        return 0
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            return int(conn.execute(
+                "SELECT COUNT(1) FROM photo_scores WHERE caption IS NULL OR side_caption IS NULL"
+            ).fetchone()[0])
+        finally:
+            conn.close()
+    except Exception:
+        return 0
 
 
 def load_sim_rows():
@@ -414,10 +756,11 @@ def extract_date_from_exif(exif_json: str | None) -> str:
 # HTML builders
 # --------------------------
 
-def build_html(rows, page: int, page_size: int, total_count: int):
+def build_html(rows, page: int, page_size: int, total_count: int, type_options: list[dict] | None = None, pending_count: int = 0):
     items_html = []
+    type_options = type_options or []
 
-    for path, caption, ptype, m_score, b_score, reason, exif_json, width, height, orientation, used_at, side_caption in rows:
+    for path, caption, ptype, m_score, b_score, reason, exif_json, width, height, orientation, used_at, side_caption, favorite in rows:
         safe_caption = html.escape(caption or "").replace("\n", "<br>")
         safe_side = html.escape(side_caption or "").replace("\n", "<br>")
         safe_type = html.escape(ptype or "")
@@ -457,8 +800,14 @@ def build_html(rows, page: int, page_size: int, total_count: int):
             score_html = f'<div class="score">{score_line}</div>'
 
         type_html = f'<div class="type">类型: {safe_type}</div>' if safe_type else ""
+        # 未分析（占位）照片给出显式标识，免得被当成加载失败
+        pending_html = "" if (caption and side_caption) else '<div class="type"><span class="pending-badge">未分析</span></div>'
         exif_html = f'<div class="exif">{safe_exif}</div>' if safe_exif else ""
         reason_html = f'<div class="reason">理由: {safe_reason}</div>' if safe_reason else ""
+
+        is_fav = bool(favorite)
+        fav_class = "fav-btn active" if is_fav else "fav-btn"
+        fav_char = "&#9829;" if is_fav else "&#9825;"
 
         items_html.append(f"""
         <div class="item"
@@ -466,13 +815,16 @@ def build_html(rows, page: int, page_size: int, total_count: int):
              data-md="{safe_md}"
              data-memory="{m_score if m_score is not None else ''}"
              data-beauty="{b_score if b_score is not None else ''}"
+             data-favorite="{1 if is_fav else 0}"
              data-path="{html.escape(str(path))}">
             <div class="checkbox-overlay" title="点击选中/取消选中">
                 <input type="checkbox" class="item-checkbox" data-path="{html.escape(str(path))}">
             </div>
+            <button type="button" class="{fav_class}" data-path="{html.escape(str(path))}" title="标记喜欢：analyze_photos 会优先处理">{fav_char}</button>
             <div class="img-wrap">
+                <div class="img-spinner" aria-hidden="true"></div>
                 <a class="img-link" href="/sim?img={quote(img_uri)}" title="打开该照片的模拟器" onclick="window.stop();">
-                    <img src="{img_uri}" loading="lazy">
+                    <img src="{img_uri}" loading="lazy" data-full="{img_uri}" onload="this.closest('.img-wrap').classList.add('loaded')" onerror="this.closest('.img-wrap').classList.add('loaded','error')">
                 </a>
             </div>
             <div class="side-under">
@@ -481,6 +833,7 @@ def build_html(rows, page: int, page_size: int, total_count: int):
             </div>
             <div class="meta" onclick="toggleCheckbox(event, this)">
                 <div class="path">{html.escape(str(path))}</div>
+                {pending_html}
                 {type_html}
                 {score_html}
                 {reason_html}
@@ -497,12 +850,32 @@ def build_html(rows, page: int, page_size: int, total_count: int):
         """)
 
     items_str = "\n".join(items_html)
+    # 行数据多于实际卡片 = 有照片路径映射不到图片目录，显式告知免得误认为加载失败
+    skip_hint = f" · {len(rows) - len(items_html)} 张不在图片目录内未展示" if len(rows) > len(items_html) else ""
+    if not items_html:
+        items_str = """<div class="empty-tip">没有命中的照片。请调整日期/类型/只看喜欢/只看未分析筛选，或先跑一轮 analyze_photos。</div>"""
     total_pages = (total_count + page_size - 1) // page_size
 
     # 从请求参数回填（用于显示）
     md_q = (request.args.get("md", "") or "").strip()
     sort_q = (request.args.get("sort", "") or "memory").strip() or "memory"
+    type_q = (request.args.get("type", "") or "").strip()
+    fav_q = (request.args.get("fav", "") or "").strip() in ("1", "true", "yes", "on")
+    todo_q = (request.args.get("todo", "") or "").strip() in ("1", "true", "yes", "on")
     md_hint = f" · 筛选日期 {html.escape(md_q)}" if (md_q and len(md_q) == 5) else ""
+    type_hint = f" · 筛选类型 {html.escape(type_q)}" if type_q else ""
+    fav_hint = " · 只看喜欢" if fav_q else ""
+    todo_hint = " · 只看未分析" if todo_q else ""
+    # 不论是否开筛选，都告知还有多少张未分析，免得以为这些照片没入页
+    pending_hint = f" · 未分析 {pending_count} 张可勾选“只看未分析”查看" if pending_count else ""
+
+    type_options_html = "".join(
+        f'<option value="{html.escape(t["type"])}"{" selected" if t["type"] == type_q else ""}>'
+        f'{html.escape(t["type"])} ({t["count"]})</option>'
+        for t in type_options
+    )
+    fav_checked_attr = "checked" if fav_q else ""
+    todo_checked_attr = "checked" if todo_q else ""
 
     html_str = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -659,9 +1032,60 @@ def build_html(rows, page: int, page_size: int, total_count: int):
       cursor: pointer;
       accent-color: #4CAF50;
     }}
+    .fav-btn{{
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      z-index: 10;
+      width: 34px;
+      height: 34px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 19px;
+      line-height: 1;
+      cursor: pointer;
+      color: rgba(255,255,255,0.75);
+      background: rgba(0,0,0,0.45);
+      border: 1px solid rgba(255,255,255,0.22);
+      border-radius: 999px;
+      transition: transform .08s ease, color .15s ease, background .15s ease, border-color .15s ease;
+    }}
+    .fav-btn:hover{{
+      color: #ff8fab;
+      border-color: rgba(255,143,171,0.6);
+    }}
+    .fav-btn:active{{
+      transform: translateY(1px) scale(0.96);
+    }}
+    .fav-btn.active{{
+      color: #ff5c8a;
+      background: rgba(255,92,138,0.20);
+      border-color: rgba(255,92,138,0.55);
+    }}
+    .item.favorited{{
+      border-color: rgba(255,92,138,0.45);
+    }}
+    .controls input[type="checkbox"]{{
+      width: 16px;
+      height: 16px;
+      cursor: pointer;
+      accent-color: #ff5c8a;
+    }}
+    .empty-tip{{
+      grid-column: 1 / -1;
+      padding: 26px 16px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--muted);
+      background: var(--panel);
+      border: 1px dashed var(--line);
+      border-radius: var(--radius);
+    }}
 
     .img-wrap{{
       width:100%;
+      position: relative;
       background: rgba(0,0,0,0.55);
       display:flex;
       align-items:center;
@@ -675,6 +1099,49 @@ def build_html(rows, page: int, page_size: int, total_count: int):
       display:block;
       object-fit: cover;
       filter: saturate(1.04) contrast(1.02);
+    }}
+    .img-spinner{{
+      position:absolute;
+      inset:0;
+      z-index:5;
+      display:flex;
+      align-items:center;
+      justify-content:center;
+      background: rgba(0,0,0,0.35);
+      transition: opacity .25s ease, visibility .25s ease;
+    }}
+    .img-spinner::before{{
+      content:"";
+      width:26px;
+      height:26px;
+      border:3px solid rgba(255,255,255,0.22);
+      border-top-color: var(--accent);
+      border-radius:50%;
+      animation: inkspin .8s linear infinite;
+    }}
+    .img-wrap.loaded .img-spinner{{
+      opacity:0;
+      visibility:hidden;
+    }}
+    @keyframes inkspin{{ to{{ transform: rotate(360deg); }} }}
+
+    #hoverPreview{{
+      position:fixed;
+      z-index:9999;
+      display:none;
+      pointer-events:none;
+      padding:6px;
+      background: rgba(10,12,16,0.92);
+      border:1px solid var(--line);
+      border-radius:12px;
+      box-shadow: var(--shadow);
+    }}
+    #hoverPreview.show{{ display:block; }}
+    #hoverPreview img{{
+      display:block;
+      max-width:46vw;
+      max-height:82vh;
+      border-radius:8px;
     }}
     .img-link{{ display:block; width:100%; }}
     .img-link:link, .img-link:visited{{ text-decoration:none; }}
@@ -744,6 +1211,16 @@ def build_html(rows, page: int, page_size: int, total_count: int):
       color: var(--muted);
       margin-bottom: 4px;
     }}
+    .pending-badge{{
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 650;
+      color: var(--accent);
+      background: rgba(138,180,255,0.14);
+      border: 1px solid rgba(138,180,255,0.34);
+      border-radius: 999px;
+      padding: 1px 8px;
+    }}
     .score{{
       font-size: 13px;
       font-weight: 650;
@@ -786,7 +1263,7 @@ def build_html(rows, page: int, page_size: int, total_count: int):
   <div class="container">
     <h1>InkTime照片数据库</h1>
     <div class="subtitle">
-      数据库：{html.escape(str(DB_PATH))}{md_hint} · 当前页 {page} · 本页 {len(rows)} 张 · 总计 {total_count} 张（每页 {page_size} 张）
+      数据库：{html.escape(str(DB_PATH))}{md_hint}{type_hint}{fav_hint}{todo_hint}{pending_hint}{skip_hint} · 当前页 {page} · 本页 {len(rows)} 张 · 筛选结果 {total_count} 张（每页 {page_size} 张）
     </div>
 
     <div class="controls">
@@ -808,17 +1285,34 @@ def build_html(rows, page: int, page_size: int, total_count: int):
         </select>
       </label>
       <label>
+        类型：
+        <select id="typeFilter">
+          <option value="">全部</option>
+          {type_options_html}
+        </select>
+      </label>
+      <label>
         排序：
         <select id="sortBy">
           <option value="memory">按回忆度</option>
           <option value="beauty">按美观度</option>
+          <option value="favorite">喜欢的优先</option>
           <option value="time_new">按时间（新→旧）</option>
           <option value="time_old">按时间（旧→新）</option>
         </select>
       </label>
+      <label>
+        <input type="checkbox" id="favFilter" {fav_checked_attr}>
+        只看喜欢
+      </label>
+      <label>
+        <input type="checkbox" id="todoFilter" {todo_checked_attr}>
+        只看未分析
+      </label>
       <button type="button" id="randomDateBtn">随机一天</button>
       <button type="button" id="homeBtn">回到首页</button>
       <button type="button" id="clearCaptionBtn" style="margin-left: 10px; background: rgba(255,82,82,0.2); border-color: rgba(255,82,82,0.4);">清除文案</button>
+      <button type="button" id="batchFavBtn" style="background: rgba(255,92,138,0.2); border-color: rgba(255,92,138,0.4);">收藏选中</button>
       <button type="button" id="renderImageBtn" style="background: rgba(76,175,80,0.2); border-color: rgba(76,175,80,0.4);">渲染图片</button>
     </div>
 
@@ -845,15 +1339,21 @@ def build_html(rows, page: int, page_size: int, total_count: int):
     </div>
   </div>
 
+  <div id="hoverPreview"><img alt=""></div>
+
   <script>
     document.addEventListener('DOMContentLoaded', function () {{
       const monthSelect = document.getElementById('monthFilter');
       const daySelect = document.getElementById('dayFilter');
+      const typeSelect = document.getElementById('typeFilter');
+      const favFilterBox = document.getElementById('favFilter');
+      const todoFilterBox = document.getElementById('todoFilter');
       const sortSelect = document.getElementById('sortBy');
       const statusLine = document.getElementById('statusLine');
       const randomBtn = document.getElementById('randomDateBtn');
       const homeBtn = document.getElementById('homeBtn');
       const clearCaptionBtn = document.getElementById('clearCaptionBtn');
+      const batchFavBtn = document.getElementById('batchFavBtn');
       const renderImageBtn = document.getElementById('renderImageBtn');
 
       const currentPage = {page};
@@ -930,6 +1430,65 @@ def build_html(rows, page: int, page_size: int, total_count: int):
         }}
       }}
 
+      // 单张标记/取消喜欢（不刷新页面，就地更新）
+      function paintFavButton(btn, isFav) {{
+        btn.classList.toggle('active', isFav);
+        btn.innerHTML = isFav ? '&#9829;' : '&#9825;';
+        const itemDiv = btn.closest('.item');
+        if (itemDiv) {{
+          itemDiv.dataset.favorite = isFav ? '1' : '0';
+          itemDiv.classList.toggle('favorited', isFav);
+        }}
+      }}
+
+      async function toggleFavorite(btn) {{
+        const isFav = !btn.classList.contains('active');
+        btn.disabled = true;
+        try {{
+          const resp = await fetch('/api/set_favorite', {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify({{ paths: [btn.dataset.path], favorite: isFav ? 1 : 0 }})
+          }});
+          const result = await resp.json();
+          if (result.success) {{
+            paintFavButton(btn, isFav);
+            statusLine.textContent = isFav ? '已标记喜欢（分析时会优先处理）' : '已取消喜欢';
+          }} else {{
+            statusLine.textContent = '标记失败: ' + (result.error || '未知错误');
+          }}
+        }} catch (e) {{
+          statusLine.textContent = '请求失败: ' + e;
+        }} finally {{
+          btn.disabled = false;
+        }}
+      }}
+
+      // 批量收藏选中照片
+      async function batchFavorite() {{
+        const paths = getSelectedPaths();
+        if (!paths.length) {{
+          statusLine.textContent = '请先勾选要收藏的照片';
+          return;
+        }}
+        try {{
+          const resp = await fetch('/api/set_favorite', {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify({{ paths, favorite: 1 }})
+          }});
+          const result = await resp.json();
+          if (result.success) {{
+            statusLine.textContent = `已收藏 ${{result.count}} 张照片`;
+            setTimeout(() => window.location.reload(), 800);
+          }} else {{
+            statusLine.textContent = '收藏失败: ' + (result.error || '未知错误');
+          }}
+        }} catch (e) {{
+          statusLine.textContent = '请求失败: ' + e;
+        }}
+      }}
+
       async function updateSideCaption(path, sideCaption, btn) {{
         const originalText = btn.textContent;
         btn.disabled = true;
@@ -960,7 +1519,20 @@ def build_html(rows, page: int, page_size: int, total_count: int):
       }}
 
       if (clearCaptionBtn) clearCaptionBtn.addEventListener('click', clearCaptions);
+      if (batchFavBtn) batchFavBtn.addEventListener('click', batchFavorite);
       if (renderImageBtn) renderImageBtn.addEventListener('click', renderImages);
+
+      // 心形按钮：阻止冒泡（不要触发卡片选中）
+      document.querySelectorAll('.fav-btn').forEach(btn => {{
+        btn.addEventListener('click', function (ev) {{
+          ev.preventDefault();
+          ev.stopPropagation();
+          toggleFavorite(this);
+        }});
+      }});
+
+      // 已喜欢卡片初始描边
+      document.querySelectorAll('.item[data-favorite="1"]').forEach(el => el.classList.add('favorited'));
 
       // 为所有应用按钮添加点击事件
       document.querySelectorAll('.apply-btn').forEach(btn => {{
@@ -987,14 +1559,23 @@ def build_html(rows, page: int, page_size: int, total_count: int):
         const url = new URL(window.location.href);
         const md = (url.searchParams.get('md') || '').trim();
         const sort = (url.searchParams.get('sort') || '').trim() || 'memory';
+        const type = (url.searchParams.get('type') || '').trim();
+        const fav = (url.searchParams.get('fav') || '').trim() === '1';
+        const todo = (url.searchParams.get('todo') || '').trim() === '1';
         const page = parseInt(url.searchParams.get('page') || '1', 10) || 1;
-        return {{ url, md, sort, page }};
+        return {{ url, md, sort, type, fav, todo, page }};
       }}
 
       function setSelectsFromUrl() {{
         const p = getParams();
         // sort
         if (sortSelect) sortSelect.value = p.sort;
+        // type
+        if (typeSelect) typeSelect.value = p.type;
+        // fav
+        if (favFilterBox) favFilterBox.checked = p.fav;
+        // todo（只看未分析）
+        if (todoFilterBox) todoFilterBox.checked = p.todo;
         // md -> month/day
         if (p.md && p.md.length === 5 && p.md.indexOf('-') === 2) {{
           const parts = p.md.split('-');
@@ -1010,25 +1591,42 @@ def build_html(rows, page: int, page_size: int, total_count: int):
         }}
       }}
 
-      function buildReviewUrl(md, sort, page) {{
+      function buildReviewUrl(md, sort, page, type, fav, todo) {{
         const url = new URL(window.location.href);
         url.pathname = '/review';
         if (md && md.length === 5 && md.indexOf('-') === 2) url.searchParams.set('md', md);
         else url.searchParams.delete('md');
+        if (type) url.searchParams.set('type', type);
+        else url.searchParams.delete('type');
+        if (fav) url.searchParams.set('fav', '1');
+        else url.searchParams.delete('fav');
+        if (todo) url.searchParams.set('todo', '1');
+        else url.searchParams.delete('todo');
         if (sort) url.searchParams.set('sort', sort);
         else url.searchParams.delete('sort');
         url.searchParams.set('page', String(page || 1));
         return url.toString();
       }}
 
+      function currentFilters() {{
+        const p = getParams();
+        return {{
+          md: p.md,
+          sort: (sortSelect && sortSelect.value) ? sortSelect.value : p.sort,
+          type: (typeSelect && typeSelect.value) ? typeSelect.value : '',
+          fav: !!(favFilterBox && favFilterBox.checked),
+          todo: !!(todoFilterBox && todoFilterBox.checked)
+        }};
+      }}
+
       function goPage(p) {{
-        const params = getParams();
-        navigateTo(buildReviewUrl(params.md, params.sort, p));
+        const f = currentFilters();
+        navigateTo(buildReviewUrl(f.md, f.sort, p, f.type, f.fav, f.todo));
       }}
 
       function goHome() {{
-        const params = getParams();
-        navigateTo(buildReviewUrl('', params.sort || 'memory', 1));
+        const f = currentFilters();
+        navigateTo(buildReviewUrl('', f.sort || 'memory', 1, f.type, f.fav, f.todo));
       }}
 
       async function pickRandomDate() {{
@@ -1046,8 +1644,8 @@ def build_html(rows, page: int, page_size: int, total_count: int):
           }}
           const idx = Math.floor(Math.random() * arr.length);
           const md = String(arr[idx] || '').trim();
-          const params = getParams();
-          navigateTo(buildReviewUrl(md, params.sort || 'memory', 1));
+          const f = currentFilters();
+          navigateTo(buildReviewUrl(md, f.sort || 'memory', 1, f.type, f.fav, f.todo));
         }} catch (e) {{
           if (statusLine) statusLine.textContent = '随机失败：' + e;
         }}
@@ -1056,24 +1654,39 @@ def build_html(rows, page: int, page_size: int, total_count: int):
       function onMonthDayChange() {{
         const mVal = (monthSelect && monthSelect.value) ? monthSelect.value : '';
         const dVal = (daySelect && daySelect.value) ? daySelect.value : '';
-        const sortBy = (sortSelect && sortSelect.value) ? sortSelect.value : 'memory';
+        const f = currentFilters();
 
         if (!mVal && !dVal) {{
-          navigateTo(buildReviewUrl('', sortBy, 1));
+          navigateTo(buildReviewUrl('', f.sort, 1, f.type, f.fav, f.todo));
           return;
         }}
         if (mVal && dVal) {{
           const md = mVal + '-' + dVal;
-          navigateTo(buildReviewUrl(md, sortBy, 1));
+          navigateTo(buildReviewUrl(md, f.sort, 1, f.type, f.fav, f.todo));
           return;
         }}
         // 只选了一个，不跳转，避免生成无意义的 md
       }}
 
       function onSortChange() {{
-        const params = getParams();
-        const sortBy = (sortSelect && sortSelect.value) ? sortSelect.value : 'memory';
-        navigateTo(buildReviewUrl(params.md, sortBy, 1));
+        const f = currentFilters();
+        navigateTo(buildReviewUrl(f.md, f.sort, 1, f.type, f.fav, f.todo));
+      }}
+
+      function onTypeChange() {{
+        const f = currentFilters();
+        navigateTo(buildReviewUrl(f.md, f.sort, 1, f.type, f.fav, f.todo));
+      }}
+
+      function onFavFilterChange() {{
+        const f = currentFilters();
+        navigateTo(buildReviewUrl(f.md, f.sort, 1, f.type, f.fav, f.todo));
+      }}
+
+      function onTodoFilterChange() {{
+        const f = currentFilters();
+        // 未分析照片不参与日期/类型筛选，勾上时顺手清掉，避免 UI 与结果不一致
+        navigateTo(buildReviewUrl('', f.sort, 1, f.todo ? '' : f.type, f.fav, f.todo));
       }}
 
       // 分页按钮
@@ -1096,6 +1709,9 @@ def build_html(rows, page: int, page_size: int, total_count: int):
 
       if (monthSelect) monthSelect.addEventListener('change', onMonthDayChange);
       if (daySelect) daySelect.addEventListener('change', onMonthDayChange);
+      if (typeSelect) typeSelect.addEventListener('change', onTypeChange);
+      if (favFilterBox) favFilterBox.addEventListener('change', onFavFilterChange);
+      if (todoFilterBox) todoFilterBox.addEventListener('change', onTodoFilterChange);
       if (sortSelect) sortSelect.addEventListener('change', onSortChange);
       if (randomBtn) randomBtn.addEventListener('click', pickRandomDate);
       if (homeBtn) homeBtn.addEventListener('click', goHome);
@@ -1111,6 +1727,55 @@ def build_html(rows, page: int, page_size: int, total_count: int):
           try {{ window.stop(); }} catch (e) {{}}
         }}
       }}, true);
+
+      // 鼠标悬停大图预览（复用卡片里的原图 URL，浏览器已有缓存）
+      (function setupHoverPreview() {{
+        const preview = document.getElementById('hoverPreview');
+        if (!preview) return;
+        const previewImg = preview.querySelector('img');
+        let hideTimer = null;
+
+        function position(x, y) {{
+          const pad = 16;
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          // 先量一下尺寸（可能为 0，下一帧再定位）
+          const w = preview.offsetWidth || 320;
+          const h = preview.offsetHeight || 240;
+          let left = x + pad;
+          let top = y + pad;
+          if (left + w > vw - 8) left = Math.max(8, x - w - pad);
+          if (top + h > vh - 8) top = Math.max(8, y - h - pad);
+          preview.style.left = left + 'px';
+          preview.style.top = top + 'px';
+        }}
+
+        function show(item, x, y) {{
+          const img = item.querySelector('.img-wrap img');
+          if (!img) return;
+          const src = img.getAttribute('data-full') || img.getAttribute('src');
+          if (!src) return;
+          if (hideTimer) {{ clearTimeout(hideTimer); hideTimer = null; }}
+          if (previewImg.getAttribute('src') !== src) previewImg.setAttribute('src', src);
+          preview.classList.add('show');
+          position(x, y);
+        }}
+
+        function hide() {{
+          // 小延迟，避免在卡片间移动时闪烁
+          if (hideTimer) clearTimeout(hideTimer);
+          hideTimer = setTimeout(() => preview.classList.remove('show'), 120);
+        }}
+
+        document.querySelectorAll('.item').forEach(item => {{
+          item.addEventListener('mouseenter', (ev) => show(item, ev.clientX, ev.clientY));
+          item.addEventListener('mousemove', (ev) => {{
+            if (preview.classList.contains('show')) position(ev.clientX, ev.clientY);
+          }});
+          item.addEventListener('mouseleave', hide);
+        }});
+        window.addEventListener('scroll', () => preview.classList.remove('show'), {{ passive: true }});
+      }})();
 
       setSelectsFromUrl();
     }});
@@ -1139,44 +1804,8 @@ def build_simulator_html(sim_rows, selected_img: str = "", manual_items=None):
         items = []
 
     def _parse_tags(ptype_val) -> list[str]:
-        """把 DB 的 type 字段解析成 tag 数组。
-        兼容三种常见存储：
-        - JSON 数组：   ["人物","日常"]
-        - 伪数组文本：  [人物, 日常] / [人物，日常]
-        - 普通字符串：  人物,日常 / 人物
-        注意：这里是容错解析，目的是不让 /sim 因坏数据 500。
-        """
-        if ptype_val is None:
-            return []
-        s = str(ptype_val).strip()
-        if not s:
-            return []
-
-        # 1) 先尝试严格 JSON
-        if s.startswith("[") and s.endswith("]"):
-            try:
-                arr = json.loads(s)
-                if isinstance(arr, list):
-                    out = []
-                    for x in arr:
-                        t = str(x).strip()
-                        if t:
-                            out.append(t)
-                    return out
-            except Exception:
-                # JSON 不合法：继续走容错
-                pass
-
-        # 2) 容错：去掉最外层 [] 以及引号，然后按逗号/中文逗号切
-        if s.startswith("[") and s.endswith("]"):
-            s = s[1:-1].strip()
-
-        # 去掉可能出现的引号
-        s = s.replace('"', '').replace("'", "")
-
-        parts = [p.strip() for p in s.replace('，', ',').split(',')]
-        out = [p for p in parts if p]
-        return out
+        # 统一走模块级容错解析（/review 类型筛选用的是同一套切分规则）
+        return parse_type_tags(ptype_val)
 
     if manual_items is None:
         for (
@@ -2135,16 +2764,28 @@ def review():
 
     md = (request.args.get('md', '') or '').strip()
     sort = (request.args.get('sort', '') or 'memory').strip() or 'memory'
+    ptype = (request.args.get('type', '') or '').strip()
+    fav_only = (request.args.get('fav', '') or '').strip() in ('1', 'true', 'yes', 'on')
 
-    rows, total_count = load_rows(page=page, page_size=REVIEW_PAGE_SIZE, md=md, sort=sort)
-    if not rows:
+    todo_only = (request.args.get('todo', '') or '').strip() in ('1', 'true', 'yes', 'on')
+
+    rows, total_count = load_rows(page=page, page_size=REVIEW_PAGE_SIZE, md=md, sort=sort, ptype=ptype, fav_only=fav_only, todo_only=todo_only)
+    has_filter = bool(md or ptype or fav_only or todo_only)
+    if not rows and not has_filter:
         return Response(
             "数据库里没有可展示的数据。请先运行你的分析脚本生成评分与文案。",
             status=404,
             mimetype="text/plain; charset=utf-8",
         )
 
-    html_str = build_html(rows, page=page, page_size=REVIEW_PAGE_SIZE, total_count=total_count)
+    html_str = build_html(
+        rows,
+        page=page,
+        page_size=REVIEW_PAGE_SIZE,
+        total_count=total_count,
+        type_options=_load_all_type_list(),
+        pending_count=count_pending_photos(),
+    )
     return Response(html_str, mimetype="text/html; charset=utf-8")
 
 
@@ -2154,6 +2795,66 @@ def api_md_list():
     _require_webui_enabled()
     md_list = _load_all_md_list()
     return Response(json.dumps(md_list, ensure_ascii=False), mimetype='application/json; charset=utf-8')
+
+
+# API endpoint for type list（带数量，按数量降序）
+@app.get('/api/type_list')
+def api_type_list():
+    _require_webui_enabled()
+    type_list = _load_all_type_list()
+    return Response(json.dumps(type_list, ensure_ascii=False), mimetype='application/json; charset=utf-8')
+
+
+@app.post('/api/set_favorite')
+def api_set_favorite():
+    """标记/取消喜欢。支持单张（paths 长度 1）与批量。
+    favorite 可以是 1/0，也可以传 toggle=True 做反转。
+    """
+    _require_webui_enabled()
+    _ensure_favorite_column()
+    try:
+        data = request.get_json(silent=True) or {}
+        paths = data.get('paths') or ([data['path']] if data.get('path') else [])
+        paths = [str(p) for p in paths if p]
+        if not paths:
+            return json.dumps({'success': False, 'error': '没有指定照片路径'}), 400
+
+        conn = sqlite3.connect(DB_PATH)
+        c = conn.cursor()
+
+        if data.get('toggle'):
+            placeholders = ','.join(['?'] * len(paths))
+            rows = c.execute(
+                f"SELECT path, COALESCE(favorite, 0) FROM photo_scores WHERE path IN ({placeholders})",
+                paths,
+            ).fetchall()
+            updates = [(0 if (row[1] or 0) else 1, row[0]) for row in rows]
+        else:
+            try:
+                fav = 1 if int(data.get('favorite', 0) or 0) else 0
+            except Exception:
+                fav = 0
+            updates = [(fav, p) for p in paths]
+
+        if not updates:
+            conn.close()
+            return json.dumps({'success': False, 'error': '照片不在数据库里'}), 404
+
+        cur = conn.cursor()
+        changed = 0
+        for fav_value, p in updates:
+            cur.execute("UPDATE photo_scores SET favorite = ? WHERE path = ?", (fav_value, p))
+            changed += cur.rowcount
+        conn.commit()
+        conn.close()
+
+        if changed == 0:
+            return json.dumps({'success': False, 'error': '照片不在数据库里'}), 404
+
+        # 类型统计不依赖 favorite，喜欢数量只在页头实时显示，无需失效缓存
+        return json.dumps({'success': True, 'count': changed}), 200
+    except Exception as e:
+        return json.dumps({'success': False, 'error': str(e)}), 500
 
 
 @app.post('/api/clear_captions')
@@ -2359,6 +3060,12 @@ def images(subpath: str):
         try:
             p = _safe_join(base_dir, subpath)
             if p.exists() and p.is_file():
+                if p.suffix.lower() in _HEIF_EXTS:
+                    try:
+                        return send_file(_heic_preview_file(p), mimetype="image/jpeg", as_attachment=False)
+                    except Exception as e:
+                        print(f"[WARN] HEIC 预览转换失败 {p.name}: {e}")
+                        abort(404)
                 return _send_static_file(p)
         except Exception:
             continue
@@ -2490,4 +3197,8 @@ if __name__ == "__main__":
     print(f"[InkTime] key: {DOWNLOAD_KEY}")
     print(f"[InkTime] listen: {FLASK_HOST}:{FLASK_PORT}")
     print(f"[InkTime] open: http://127.0.0.1:{FLASK_PORT}/  (本机)")
+    # 启动时先把磁盘照片同步为数据库占位记录：
+    # 即使还没分析，也能在 /review 预览、标记喜欢。
+    if ENABLE_REVIEW_WEBUI:
+        refresh_photo_list()
     app.run(host=FLASK_HOST, port=FLASK_PORT, debug=False)

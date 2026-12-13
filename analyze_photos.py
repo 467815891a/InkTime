@@ -15,6 +15,13 @@ from PIL import Image, ExifTags, ImageOps
 import config as cfg
 import shutil
 
+try:  # HEIC/HEIF 需要 pillow-heif 才能被 Pillow 打开
+    from pillow_heif import register_heif_opener
+
+    register_heif_opener()
+except Exception:
+    pass
+
 
 # =======================
 # NAS 掉盘守护（macOS /Volumes）
@@ -279,7 +286,8 @@ def ensure_table(conn: sqlite3.Connection) -> None:
             exif_gps_lon      REAL,
             exif_gps_alt      REAL,
             side_caption      TEXT,
-            exif_city         TEXT
+            exif_city         TEXT,
+            favorite          INTEGER DEFAULT 0
         )
         """
     )
@@ -349,6 +357,11 @@ def ensure_table(conn: sqlite3.Connection) -> None:
         pass
     try:
         cur.execute("ALTER TABLE photo_scores ADD COLUMN exif_city TEXT")
+    except sqlite3.OperationalError:
+        pass
+    # 用户在前端标记的“喜欢”：1 表示优先处理
+    try:
+        cur.execute("ALTER TABLE photo_scores ADD COLUMN favorite INTEGER DEFAULT 0")
     except sqlite3.OperationalError:
         pass
     conn.commit()
@@ -535,7 +548,8 @@ def generate_side_caption(image_path: Path) -> str | None:
 
 
 def list_images(limit: int | None = None) -> list[Path]:
-    exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".HEIC"}
+    # 后缀统一按小写比较；写成 ".HEIC" 会让 iPhone 拍的照片永远扫不到
+    exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".heic", ".heif"}
     files = []
     print("[INFO] 正在递归扫描图片目录，请稍候……")
     scanned = 0
@@ -606,6 +620,47 @@ def filter_missing_fields(conn: sqlite3.Connection, paths: list[Path]) -> list[t
             result.append((Path(path), 'side_caption_only'))
     
     return result
+
+
+def load_favorite_paths(conn: sqlite3.Connection) -> set[str]:
+    """读出用户在前端标记为“喜欢”的照片路径集合。"""
+    try:
+        rows = conn.execute(
+            "SELECT path FROM photo_scores WHERE COALESCE(favorite, 0) = 1"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        # 老库还没有 favorite 列
+        return set()
+    return {str(r[0]) for r in rows}
+
+
+def prioritize_targets(
+    conn: sqlite3.Connection, items: list[tuple[Path, str]]
+) -> tuple[list[tuple[Path, str]], dict]:
+    """排序本次要处理的图片：
+    1）用户标记“喜欢”的照片排在最前；
+    2）其余保持原有扫描顺序。
+    未分析的照片还没有美观度/回忆度分数，无法用分数决定“先分析哪张”，
+    因此不再按分数排序，只保留“喜欢优先”。
+    这样即使在 BATCH_LIMIT 下被截断，优先被处理的也是用户标记过的照片。
+    """
+    if not items:
+        return [], {"fav": 0}
+
+    fav_paths = load_favorite_paths(conn)
+
+    # 元组比较：喜欢优先；同等条件下用原始扫描索引保持稳定顺序
+    ordered = sorted(
+        enumerate(items),
+        key=lambda pair: (0 if str(pair[1][0]) in fav_paths else 1, pair[0]),
+    )
+    ordered = [item for _, item in ordered]
+
+    stats = {
+        "fav": sum(1 for p, _ in ordered if str(p) in fav_paths),
+        "fav_set": fav_paths,
+    }
+    return ordered, stats
 
 
 def _convert_gps_to_deg(value):
@@ -1167,7 +1222,7 @@ def main():
         conn.close()
         return
     
-    # 合并处理列表：未分析的图片优先
+    # 合并处理列表：未分析的图片 + 缺字段的图片
     target_items = []
         
     # 添加未分析的图片（标记为 'new'）
@@ -1176,7 +1231,14 @@ def main():
         
     # 添加缺少字段的图片
     target_items.extend(missing_field_items)
-        
+
+    # 排序：已标记“喜欢”的优先，其余保持扫描顺序
+    target_items, prio_stats = prioritize_targets(conn, target_items)
+    fav_set = prio_stats["fav_set"]
+    if prio_stats["fav"]:
+        print(f"[INFO] 本次队列中有 {prio_stats['fav']} 张已标记“喜欢”的照片，已排在最前。")
+    print("[INFO] 排序完成：喜欢的照片排在最前，其余按扫描顺序（未分析照片没有分数，不按分数排序）。")
+
     if BATCH_LIMIT is not None:
         target_items = target_items[:BATCH_LIMIT]
     
@@ -1187,6 +1249,7 @@ def main():
     print(f"[INFO] 本次准备处理 {len(target_items)} 张图片（快照总数 {total}，已分析 {already_done}）。")
     print(f"     - 其中 {len(unscored_paths)} 张完全未分析")
     print(f"     - 其中 {len(missing_field_items)} 张缺少部分字段")
+    print(f"     - 处理顺序：喜欢的照片优先，其余按扫描顺序")
 
     cur = conn.cursor()
     start_time = time.time()
@@ -1195,15 +1258,16 @@ def main():
         t_photo_start = time.perf_counter()
         sep = "=" * 60
         print("\n" + sep)
+        fav_mark = "♥ " if str(path) in fav_set else ""
         if item_type == 'new':
-            print(f"[{idx}/{len(target_items)}] 处理(新图片): {path}")
+            print(f"[{idx}/{len(target_items)}] {fav_mark}处理(新图片): {path}")
         else:
             missing_desc = {
                 'both': '缺少caption和side_caption',
                 'caption_only': '缺少caption',
                 'side_caption_only': '缺少side_caption'
             }
-            print(f"[{idx}/{len(target_items)}] 处理({missing_desc[item_type]}): {path}")
+            print(f"[{idx}/{len(target_items)}] {fav_mark}处理({missing_desc[item_type]}): {path}")
         
         # 根据不同类型采用不同的处理逻辑
         if item_type == 'new':
@@ -1376,13 +1440,15 @@ def main():
              exif_json, raw_json,
              exif_datetime, exif_make, exif_model,
              exif_iso, exif_exposure_time, exif_f_number, exif_focal_length,
-             exif_gps_lat, exif_gps_lon, exif_gps_alt, side_caption, exif_city)
+             exif_gps_lat, exif_gps_lon, exif_gps_alt, side_caption, exif_city,
+             favorite)
             VALUES (?, ?, ?, ?, ?, ?,
                     ?, ?, ?, COALESCE((SELECT used_at FROM photo_scores WHERE path = ?), NULL),
                     ?, ?,
                     ?, ?, ?,
                     ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?)
+                    ?, ?, ?, ?, ?,
+                    COALESCE((SELECT favorite FROM photo_scores WHERE path = ?), 0))
             """,
             (
                 str(path),
@@ -1409,6 +1475,7 @@ def main():
                 exif_gps_alt,
                 side_caption,
                 exif_city,
+                str(path),
             ),
         )
         conn.commit()

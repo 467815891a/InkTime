@@ -20,6 +20,13 @@ from typing import List, Dict, Any, Tuple, Optional
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter, ImageEnhance
 import config as cfg
 
+try:  # HEIC/HEIF 需要 pillow-heif 才能被 Pillow 打开（server 也引用本模块，注册一次即可）
+    from pillow_heif import register_heif_opener
+
+    register_heif_opener()
+except Exception:
+    pass
+
 
 TODAY = dt.date.today()
 
